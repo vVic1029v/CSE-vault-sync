@@ -20,7 +20,7 @@
 #   Timetable/ + Courses/ are git-tracked  -> checkpoint / diff / rollback via git
 #   Brightspace/ is git-ignored (by policy: never commit downloaded course
 #     material) -> covered by a full pre-sync backup + sha256 manifests
-#     under /tmp instead. Rollback restores the backup verbatim.
+#     under disk cache instead. Rollback restores the backup verbatim.
 set -euo pipefail
 
 SYNC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -289,19 +289,23 @@ for f in AGENT-SUMMARY.md Habits.md; do
     git -C "$VAULT" ls-files --error-unmatch -- "$f" >/dev/null 2>&1 || SUMMARY_WAS_TRACKED=0
 done
 
-WORK="$(mktemp -d /tmp/vault-sync-XXXXXX)"
+WORK_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/vault-sync"
+mkdir -p "$WORK_ROOT"
+WORK="$(mktemp -d "$WORK_ROOT/vault-sync-XXXXXX")"
 LOG="$WORK/run.log"
 
 # Prune workdirs left by previous runs, keeping only the newest one.
-# Each workdir holds a full Brightspace backup (~GBs on tmpfs), so a
-# second run can fill /tmp and take the session down (incident
-# 2026-11-16: 5.8G backup x2 on a 16G tmpfs). Only our own dirs are
-# touched (shared /tmp: each user keeps their last). Backups inherit
-# the vault's read-only bits via `cp -a`, so re-add write permission
-# first — plain `rm -rf` fails with Permission denied (no sudo needed;
-# everything here is owned by us).
-prune_old_workdirs() {
-    local d keep=1
+# Each workdir holds a full Brightspace backup (~GBs). These used to
+# live on the /tmp tmpfs, where a second run could fill it and take the
+# session down (incident 2026-11-16: 5.8G backup x2 on a 16G tmpfs);
+# they now live disk-backed under $WORK_ROOT (same filesystem as the
+# vault, which also keeps a future hardlink snapshot possible).
+# Only our own dirs are touched (shared machine: each user keeps their
+# last). Backups inherit the vault's read-only bits via `cp -a`, so
+# re-add write permission first — plain `rm -rf` fails with Permission
+# denied (no sudo needed; everything here is owned by us).
+prune_old_workdirs() {  # $1 = root dir, $2 = keep count
+    local root="$1" keep="$2" d
     while IFS= read -r d; do
         [[ "$d" == "$WORK" ]] && continue
         if [[ "$keep" -gt 0 ]]; then
@@ -314,10 +318,12 @@ prune_old_workdirs() {
         else
             warn "WARNING: could not remove stale workdir $d (remove it manually)"
         fi
-    done < <(find /tmp -maxdepth 1 -name 'vault-sync-*' -user "$(id -un)" \
+    done < <(find "$root" -maxdepth 1 -name 'vault-sync-*' -user "$(id -un)" \
         -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2- || true)
 }
-prune_old_workdirs
+prune_old_workdirs "$WORK_ROOT" 1
+# One-time migration: pre-2026-11-16 runs kept workdirs on /tmp.
+prune_old_workdirs /tmp 0
 
 # Brightspace is git-ignored: snapshot it with a verbatim backup + manifests.
 # Manifests are built by vaultlib/manifest.py (one process, size+mtime
@@ -338,11 +344,13 @@ if [[ "$SKIP_BS" -eq 0 && -d "$VAULT/Brightspace" ]]; then
     # Previous run's post-sync manifest (prune kept the newest old
     # workdir): files untouched since reuse their sha via size+mtime.
     BS_PREV=""
-    for cand in $(ls -td /tmp/vault-sync-*/bs-after.sums 2>/dev/null || true); do
+    while IFS= read -r cand; do
         d="${cand%/bs-after.sums}"
         [[ "$d" == "$WORK" ]] && continue
         if [[ -f "$d/bs-after.stat" ]]; then BS_PREV="${cand%.sums}"; break; fi
-    done
+    done < <(find "$WORK_ROOT" -maxdepth 2 -name 'bs-after.sums' \
+        -user "$(id -un)" -printf '%T@ %p\n' 2>/dev/null \
+        | sort -rn | cut -d' ' -f2- || true)
     bs_manifest "$VAULT/Brightspace" "$WORK/bs-before" "$BS_PREV"
     # Files touched after the last successful sync OR vault build are
     # (almost certainly) hand edits inside the read-only mirror — the

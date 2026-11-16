@@ -26,3 +26,6 @@ Thumbs.db
 # Logs / temp
 *.log
 /tmp/
+
+# Local machine notes — not part of the shared repo
+WRAPPER.md

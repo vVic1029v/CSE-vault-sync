@@ -332,16 +332,16 @@ def main(argv=None):
     L.append("> Generated file — do not hand-edit. Regenerate with "
              "`python3 ~/Projects/CSE-vault-sync/agent-summary.py`.")
     L.append("")
-    section(L, "📚 STUDY — urgent (due ≤ 7 days)", [fmt_task(t) for t in study])
-    section(L, "🎓 EXAMS — ≤ 30 days", [fmt_task(t) for t in exams])
-    section(L, "🛠️ PROJECT — ≤ 30 days", [fmt_task(t) for t in project])
-    section(L, "🏠 LIFE — urgent (due ≤ 48h)", [fmt_task(t) for t in life])
+    section(L, "📚 STUDY — ≤ 7 days away", [fmt_task(t) for t in study])
+    section(L, "🎓 EXAMS — ≤ 30 days away", [fmt_task(t) for t in exams])
+    section(L, "🛠️ PROJECT — ≤ 30 days away", [fmt_task(t) for t in project])
+    section(L, "🏠 LIFE — ≤ 2 days away", [fmt_task(t) for t in life])
     section(L, "🔴 Overdue", [fmt_task(t) for t in overdue])
     section(L, "📅 Due today", [fmt_task(t) for t in due_today])
     section(L, "📥 No due date", [fmt_task(t) for t in nodate])
     section(L, "🗓️ Due this week", [fmt_task(t) for t in week])
     section(L, "🏫 Today's classes", [fmt_class(c) for c in today_cl])
-    section(L, f"⏭️ Upcoming classes (next {args.days}d)",
+    section(L, f"⏭️ Upcoming classes — ≤ {args.days} days away",
             [fmt_class(c) for c in upcoming], cap=25)
     section(L, "🎒 Courses", course_lines, cap=30)
     L.append(f"_Open tasks: {len(open_t)} · done checkboxes (all Daily files): "

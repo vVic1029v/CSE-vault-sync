@@ -71,27 +71,11 @@ def kind_of(desc):
     return extract_field(desc, "Type")
 
 
-def has_parent(note, parent_stem):
-    """True when the note's VirtFolder Folders: points at parent."""
-    try:
-        text = note.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    if not text.startswith("---"):
-        return False
-    fm = text.split("---", 2)[1]
-    return f"[[{parent_stem}]]" in fm.split("tags:", 1)[0] if "tags:" in fm \
-        else f"[[{parent_stem}]]" in fm
+GENERATED_DIRS = ("Brightspace", "Courses", "Timetable")
 
 
 def course_targets(vault, code):
-    """Vault-side Courses/ hub links, one per '/'-separated code part.
-
-    Returns [(link_target, lecture_scan_note_or_None)]: the hub link always
-    points at Courses/<Brightspace-dir>; the scan note is the user's own
-    (OLD) course note when one exists, used only to find same-date lecture
-    notes — never linked.
-    """
+    """Vault-side Courses/ hub links, one per '/'-separated code part."""
     targets = []
     bs = vault / "Brightspace"
     for part in [c.strip() for c in re.split(r"[/,]", code or "") if c.strip()]:
@@ -102,66 +86,143 @@ def course_targets(vault, code):
         if d is None:
             continue
         link = f"Courses/{d.name}"
-        scan = next((p for p in sorted(vault.glob("*.md"))
-                     if p.name.startswith(part + " ")
-                     and has_parent(p, "! Index")), None)
-        if link not in [t[0] for t in targets]:
-            targets.append((link, scan))
+        if link not in targets:
+            targets.append(link)
     return targets
 
 
-def children_of(vault, parent_stem):
-    """Notes whose VirtFolder Folders: points at parent (one level)."""
-    kids = []
-    cands = list(vault.glob("*.md"))
-    ex = vault / "Excalidraw"
-    if ex.is_dir():
-        cands += list(ex.glob("*.md"))
-    target = f"[[{parent_stem}]]"
-    for p in cands:
+def lecture_note_for(vault, code, day):
+    """User note shaped 'CODE - DATE( - title)?.md' for day, whole vault.
+
+    Parenting is irrelevant — only the filename matters. Generated dirs
+    (Brightspace/Courses/Timetable) and Excalidraw artifacts
+    ('*.excalidraw.md', which are drawing payloads, not notes) are
+    skipped.
+    """
+    if not code or not day:
+        return None
+    rx = re.compile(r"^" + re.escape(code)
+                    + r" - (\d{4}-\d{2}-\d{2})( - .*)?\.md$")
+    for p in sorted(vault.rglob("*.md")):
         try:
-            text = p.read_text(encoding="utf-8")
+            rel = p.relative_to(vault)
+        except ValueError:
+            continue
+        if rel.parts[0] in GENERATED_DIRS:
+            continue
+        if p.name.endswith(".excalidraw.md"):
+            continue
+        m = rx.match(p.name)
+        if m and m.group(1) == day:
+            return p
+    return None
+
+
+def build_auto(title, when, code, kind, room, targets, lecture):
+    """AUTO marked region for one instance note."""
+    auto = [f"# {title}", "",
+            "> [!info]- 🕐 When & where",
+            f"> **{when}**"]
+    if room and room != "No Room (No Room)":
+        auto.append(f"> {room}")
+    if kind:
+        auto.append(f"> **Type:** {kind}")
+    auto += ["",
+             "> [!warning]- ⛔ Auto-generated section",
+             "> Everything outside the AUTO markers is yours and is kept. "
+             "Dragging on the calendar is reverted. Hand-made sessions go "
+             "in `Sessions/`.",
+             ""]
+    if targets or lecture:
+        auto.append("> [!note]- 🔗 Links")
+        if targets:
+            dirnames = [t.split("/", 1)[1] for t in targets]
+            auto.append("> - Course: " + " · ".join(f"[[{t}]]"
+                                                    for t in targets))
+            auto.append("> - Notebook: " + " · ".join(
+                f"[[Courses/{d} Notebook|📓 {d} Notebook]]" for d in dirnames))
+            auto.append("> - Brightspace: " + " · ".join(
+                f"[[Brightspace/{d}/{d}]]" for d in dirnames))
+        if lecture:
+            auto.append(f"> - Lecture notes: [[{lecture.stem}]]")
+        elif targets:
+            auto.append("> - _No dated lecture note for this day yet._")
+        auto.append("")
+    return "\n".join(auto)
+
+
+def refresh_links(out_dir, vault):
+    """Offline link refresh of existing instance notes (no ICS fetch).
+
+    Recomputes Course/Notebook/Brightspace + dated lecture-note links
+    from current vault state, so `--cached` runs still pick up new
+    `CODE - DATE - title` notes. Only the AUTO block and the derived
+    `course_notes:`/`lecture:` frontmatter lines are rewritten;
+    everything else (frontmatter, static headers, user prose) is kept
+    verbatim. Files already up to date are left untouched.
+    """
+    import yaml
+    n, changed, linked = 0, 0, 0
+    for path in sorted(out_dir.glob("*.md")):
+        try:
+            text = path.read_text(encoding="utf-8")
         except OSError:
             continue
-        if not text.startswith("---"):
+        if AUTO_START not in text or AUTO_END not in text:
             continue
-        fm = text.split("---", 2)[1]
-        m = re.search(r"^Folders:\s*(.*)$", fm, re.M)
-        if not m:
+        head, _, tail = split_markers(text)
+        if not head.startswith("---"):
             continue
-        rest = m.group(1).strip()
-        if rest:  # single-line form: Folders: "[[X]]"
-            if target in rest:
-                kids.append(p)
-        else:  # list form: following '  - "[...]"' lines
-            for line in fm.split("Folders:", 1)[1].split("\n")[1:]:
-                if re.match(r"^\s+-\s+", line):
-                    if target in line:
-                        kids.append(p)
-                        break
-                elif line.strip() == "" or line.startswith(" "):
-                    continue
-                else:
-                    break
-    return kids
-
-
-def lecture_note_for(vault, course_notes, day):
-    """First course child shaped '<course> - <date>( - <title>)?.md' for day.
-
-    Relaxed fit: anything before the first ' - ', a YYYY-MM-DD date
-    between the first and second ' - ', anything (or nothing) after.
-    The course scoping comes from tree position (course children), not
-    the filename — the name only carries the date.
-    """
-    for note in course_notes:
-        if note is None:
+        try:
+            fm = yaml.safe_load(head.split("---", 2)[1])
+        except Exception:
             continue
-        for kid in children_of(vault, note.stem):
-            m = re.search(r"^.+? - (\d{4}-\d{2}-\d{2})( - .*)?\.md$", kid.name)
-            if m and m.group(1) == day:
-                return kid
-    return None
+        if not isinstance(fm, dict):
+            continue
+        code = str(fm.get("course", "") or "")
+        day = str(fm.get("date", "") or "")
+        title = str(fm.get("title", "") or path.stem)
+        start = str(fm.get("startTime", "") or "")
+        end = str(fm.get("endTime", "") or "")
+        kind = str(fm.get("kind", "") or "")
+        room = str(fm.get("room", "") or "")
+        targets = course_targets(vault, code)
+        lecture = lecture_note_for(vault, code, day)
+        new_auto = build_auto(title, f"{day} · {start}–{end}",
+                              code, kind, room, targets, lecture)
+        lines = head.split("\n")
+        try:
+            fend = lines.index("---", 1)
+        except ValueError:
+            continue
+        fmbody = [l for l in lines[1:fend]
+                  if not l.startswith("course_notes:")
+                  and not l.startswith("lecture:")
+                  and not l.startswith("annotated:")]
+        link_lines = []
+        if targets:
+            link_lines.append("course_notes: [" + ", ".join(
+                f"\"[[{t}]]\"" for t in targets) + "]")
+        if lecture:
+            link_lines.append(f"lecture: \"[[{lecture.stem}]]\"")
+        try:
+            at = next(i for i, l in enumerate(fmbody)
+                      if l.startswith("tags:"))
+        except StopIteration:
+            at = len(fmbody)
+        fmbody[at:at] = link_lines
+        new_head = "\n".join(["---", *fmbody, *lines[fend:]])
+        new_text = new_head + AUTO_START + "\n" + new_auto + "\n" + \
+            AUTO_END + "\n" + tail
+        new_text = maintain_annotated(new_text)
+        n += 1
+        if lecture:
+            linked += 1
+        if new_text != text:
+            path.write_text(new_text.rstrip() + "\n", encoding="utf-8")
+            changed += 1
+    print(f"REFRESH: {n} notes ({changed} updated, "
+          f"{linked} lecture-linked)")
 
 
 def emit(out_dir, vault, start, end, summary, code, kind, room, uid,
@@ -174,8 +235,7 @@ def emit(out_dir, vault, start, end, summary, code, kind, room, uid,
     """
     day = start.strftime("%Y-%m-%d")
     targets = course_targets(vault, code)
-    course_notes = [n for _, n in targets if n is not None]
-    lecture = lecture_note_for(vault, course_notes, day)
+    lecture = lecture_note_for(vault, code, day)
     core = sanitize(summary, 60)
     prefix = "" if (code and core.startswith(sanitize(code))) else \
         (sanitize(code + " ", 24) if code else "")
@@ -202,41 +262,13 @@ def emit(out_dir, vault, start, end, summary, code, kind, room, uid,
         fm.append(f"room: {yq(room)}")
     if targets:
         fm.append("course_notes: [" + ", ".join(
-            f"\"[[{t}]]\"" for t, _ in targets) + "]")
+            f"\"[[{t}]]\"" for t in targets) + "]")
     if lecture:
         fm.append(f"lecture: \"[[{lecture.stem}]]\"")
     fm += [tags_line(["timetable"], partial=True),
            f"uid: {yq(uid)}", "---"]
     when = f"{day} · {start.strftime('%H:%M')}–{end.strftime('%H:%M')}"
-    auto = [f"# {title}", "",
-            "> [!info]- 🕐 When & where",
-            f"> **{when}**"]
-    if room and room != "No Room (No Room)":
-        auto.append(f"> {room}")
-    if kind:
-        auto.append(f"> **Type:** {kind}")
-    auto += ["",
-             "> [!warning]- ⛔ Auto-generated section",
-             "> Everything outside the AUTO markers is yours and is kept. "
-             "Dragging on the calendar is reverted. Hand-made sessions go "
-             "in `Sessions/`.",
-             ""]
-    if targets or lecture:
-        auto.append("> [!note]- 🔗 Links")
-        if targets:
-            dirnames = [t.split("/", 1)[1] for t, _ in targets]
-            auto.append("> - Course: " + " · ".join(f"[[{t}]]"
-                                                    for t, _ in targets))
-            auto.append("> - Notebook: " + " · ".join(
-                f"[[Courses/{d} Notebook|📓 {d} Notebook]]" for d in dirnames))
-            auto.append("> - Brightspace: " + " · ".join(
-                f"[[Brightspace/{d}/{d}]]" for d in dirnames))
-        if lecture:
-            auto.append(f"> - Lecture notes: [[{lecture.stem}]]")
-        elif targets:
-            auto.append("> - _No dated lecture note for this day yet._")
-        auto.append("")
-    new_auto = "\n".join(auto)
+    new_auto = build_auto(title, when, code, kind, room, targets, lecture)
     if path.exists():
         old = path.read_text(encoding="utf-8")
         head, _, tail = split_markers(old)
@@ -278,11 +310,17 @@ def main(argv=None):
                     help="ICS subscription URL (or TIMETABLE_ICS_URL env)")
     ap.add_argument("--days-past", type=int, default=14)
     ap.add_argument("--days-future", type=int, default=120)
+    ap.add_argument("--refresh-links", action="store_true",
+                    help="offline: recompute Links sections of existing notes "
+                    "from current vault state, no ICS fetch (for --cached runs)")
     args = ap.parse_args(argv)
-    if not args.url:
-        sys.exit("error: provide --url or TIMETABLE_ICS_URL")
     out = Path(args.output).expanduser()
     vault = out.parent
+    if args.refresh_links:
+        refresh_links(out, vault)
+        return
+    if not args.url:
+        sys.exit("error: provide --url or TIMETABLE_ICS_URL")
 
     import urllib.request
     req = urllib.request.Request(args.url, headers={"User-Agent": "Mozilla/5.0"})

@@ -179,6 +179,8 @@ def notebook_text(dirname, code):
             "> [!info]- 📓 Annotated class notes, oldest first",
             "> Live view — updates as you type in class notes. Write there; "
             "this note is read-only.",
+            "> Personal notes shaped `CODE - YYYY-MM-DD - title` "
+            "appear below under Personal notes.",
             "",
             "```dataviewjs",
             "const CODE = " + json.dumps(code) + ";",
@@ -211,6 +213,40 @@ def notebook_text(dirname, code):
             "}",
             "if (!shown) dv.paragraph('_No annotated class notes yet — "
             "write under `## Notes` in any class note._');",
+            "// Personal notes: `CODE - YYYY-MM-DD - arbitrary title`",
+            "// (date segment is for sorting; title suffix is free-form).",
+            "const userPages = dv.pages()",
+            "  .where(p => p.file.name.startsWith(CODE + ' - '))",
+            "  .where(p => !p.file.name.endsWith('.excalidraw') "
+            "&& !p.file.path.endsWith('.excalidraw.md'))",
+            "  .where(p => !p.file.path.startsWith('Courses/') "
+            "&& !p.file.path.startsWith('Timetable/') "
+            "&& !p.file.path.startsWith('Brightspace/'))",
+            "  .where(p => {",
+            "    const parts = p.file.name.split(' - ');",
+            "    return parts.length >= 2 "
+            "&& /^\\d{4}-\\d{2}-\\d{2}$/.test((parts[1] || '').trim());",
+            "  })",
+            "  .sort(p => {",
+            "    const parts = p.file.name.split(' - ');",
+            "    return (parts[1] || '').trim() + ' ' + p.file.name;",
+            "  }, 'asc');",
+            "if (userPages.length) {",
+            "  dv.header(1, 'Personal notes');",
+            "  for (const p of userPages) {",
+            "    const text = await dv.io.load(p.file.path);",
+            "    const body = text.replace(/^---\\n[\\s\\S]*?\\n---\\n?/, "
+            "'').trim();",
+            "    if (!body) continue;",
+            "    const parts = p.file.name.split(' - ');",
+            "    const datePart = (parts[1] || '').trim();",
+            "    const titlePart = parts.slice(2).join(' - ').trim() "
+            "|| p.file.name;",
+            "    dv.header(2, '[[' + p.file.path + '|' "
+            "+ (datePart + ' — ' + titlePart).replace(/\\|/g, '-') + ']]');",
+            "    dv.paragraph(body);",
+            "  }",
+            "}",
             "```",
             AUTO_END,
             ""]

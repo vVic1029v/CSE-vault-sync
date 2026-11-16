@@ -7,7 +7,8 @@
 #
 # Default mode syncs FROM SOURCE (prompts for Brightspace credentials and
 # the MyTimetable ICS URL every run). --cached rebuilds from the local
-# RAW cache instead (no network, no prompts).
+# RAW cache instead (no network, no prompts); Timetable links refresh
+# offline unless --timetable-url is given.
 #
 #   ./sync.sh                                  # from source, prompts for secrets
 #   ./sync.sh --cached                         # offline rebuild from cache
@@ -28,7 +29,7 @@ TT_DIR="$SYNC_DIR/timetable-mirror"
 CACHE_ROOT="$BS_DIR/_state/cache"   # per-user namespaces live underneath
 
 VAULT="$HOME/Documents/OBSIDIAN/holanda"
-CACHED=0; YES=0; NO_COMMIT=0; NO_SANITIZE=0
+CACHED=0; YES=0; NO_COMMIT=0; NO_SANITIZE=0; TT_REFRESH=0
 CACHE_DIR_ARG=""
 SKIP_BS=0; SKIP_TT=0; SKIP_CO=0; SKIP_SU=0
 BS_NETID_ARG=""; BS_PASSWORD_ARG=""; TT_URL_ARG=""
@@ -58,8 +59,8 @@ Universal transactional sync (Brightspace + Timetable + Courses).
 Default: sync from source (prompts for credentials + ICS URL).
   --cached             rebuild from local cache, no network (asks whose
                        cache: pass --as, else an interactive NetID prompt;
-                       Timetable is skipped unless --timetable-url is given;
-                       Courses always run)
+                       Timetable links refresh offline unless
+                       --timetable-url is given; Courses always run)
   --vault DIR          Obsidian vault (default: ~/Documents/OBSIDIAN/holanda)
   --as NETID           Brightspace owner of this run (same as --bs-netid;
                        selects the per-user download cache; required for
@@ -172,12 +173,14 @@ if [[ "$CACHED" -eq 0 ]]; then
         export TIMETABLE_ICS_URL="$TT_URL_ARG"
     fi
 else
-    # Cached: no prompts. Timetable has no offline cache (mirror.py always
-    # fetches), so it is skipped unless a URL was explicitly supplied.
+    # Cached: no prompts. Without a URL there is no ICS fetch, but the
+    # Timetable stage still runs offline (--refresh-links) so the Links
+    # callouts (course hubs + dated `CODE - DATE - title` lecture notes)
+    # stay current with vault state.
     if [[ "$SKIP_TT" -eq 0 && -z "$TT_URL_ARG" ]]; then
-        echo "CACHED: no offline cache for Timetable — skipping it"
+        echo "CACHED: no ICS fetch for Timetable — refreshing links only"
         echo "        (pass --timetable-url to fetch it anyway)"
-        SKIP_TT=1
+        TT_REFRESH=1
     elif [[ -n "$TT_URL_ARG" ]]; then
         export TIMETABLE_ICS_URL="$TT_URL_ARG"
     fi
@@ -233,6 +236,33 @@ done
 
 WORK="$(mktemp -d /tmp/vault-sync-XXXXXX)"
 LOG="$WORK/run.log"
+
+# Prune workdirs left by previous runs, keeping only the newest one.
+# Each workdir holds a full Brightspace backup (~GBs on tmpfs), so a
+# second run can fill /tmp and take the session down (incident
+# 2026-11-16: 5.8G backup x2 on a 16G tmpfs). Only our own dirs are
+# touched (shared /tmp: each user keeps their last). Backups inherit
+# the vault's read-only bits via `cp -a`, so re-add write permission
+# first — plain `rm -rf` fails with Permission denied (no sudo needed;
+# everything here is owned by us).
+prune_old_workdirs() {
+    local d keep=1
+    while IFS= read -r d; do
+        [[ "$d" == "$WORK" ]] && continue
+        if [[ "$keep" -gt 0 ]]; then
+            keep=$((keep - 1))
+            continue
+        fi
+        chmod -R u+w "$d" 2>/dev/null || true
+        if rm -rf "$d" 2>/dev/null; then
+            echo "Pruned stale workdir $d"
+        else
+            warn "WARNING: could not remove stale workdir $d (remove it manually)"
+        fi
+    done < <(find /tmp -maxdepth 1 -name 'vault-sync-*' -user "$(id -un)" \
+        -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2- || true)
+}
+prune_old_workdirs
 
 # Brightspace is git-ignored: snapshot it with a verbatim backup + manifests.
 # Manifest lines are "<sha256>\t<relpath>", sorted by path. The hash is
@@ -298,6 +328,7 @@ fi
 if [[ "$fail" -eq 0 && "$SKIP_TT" -eq 0 ]]; then
     STAGES_RUN+=("timetable")
     TT_ARGS=(-o "$VAULT/Timetable")
+    if [[ "$TT_REFRESH" -eq 1 ]]; then TT_ARGS+=(--refresh-links); fi
     if [[ -n "$DAYS_PAST" ]]; then TT_ARGS+=(--days-past "$DAYS_PAST"); fi
     if [[ -n "$DAYS_FUTURE" ]]; then TT_ARGS+=(--days-future "$DAYS_FUTURE"); fi
     sec "=== STAGE timetable ==="

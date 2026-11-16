@@ -51,33 +51,56 @@ sub()  { printf '\n%b%s%b\n' "${C_BOLD}${C_YELLOW}" "$*" "${C_OFF}"; }
 ok()   { printf '\n%b%s%b\n' "${C_BOLD}${C_GREEN}" "$*" "${C_OFF}"; }
 warn() { printf '\n%b%b%b\n' "${C_BOLD}${C_RED}" "$*" "${C_OFF}"; }
 
-# --- stage timing: `mark <label>` records wall-clock seconds since the
+# --- stage timing: `mark <label>` records wall-clock time since the
 # previous mark (the Python @timed decorator complements this with
-# intra-stage detail on stderr). The table prints on EXIT, so every
-# path — commit, rollback, in-sync, failure — reports.
-SYNC_T0=$SECONDS
-T_LAST=$SECONDS
+# intra-stage detail on stderr). Millisecond resolution + absolute clock
+# per mark so silent gaps can be cross-referenced with system logs.
+# The table prints on EXIT, so every path — commit, rollback, in-sync,
+# failure — reports.
+SYNC_T0=$EPOCHREALTIME
+T_LAST=$EPOCHREALTIME
 declare -A STAGE_SECS=()
 STAGE_ORDER=()
+us_diff() {  # $1 = start, $2 = end (EPOCHREALTIME): echo microseconds
+    local a=${1/./} b=${2/./}
+    echo $((10#$b - 10#$a))
+}
+fmt_dur() {  # microseconds -> "12.3s"
+    local ms=$(($1 / 1000))
+    printf '%d.%01ds' $((ms / 1000)) $(((ms / 100) % 10))
+}
 mark() {
-    local now=$SECONDS
-    local dt=$((now - T_LAST))
+    local now=$EPOCHREALTIME
+    local dt_us
+    dt_us=$(us_diff "$T_LAST" "$now")
     T_LAST=$now
-    STAGE_ORDER+=("$1"); STAGE_SECS["$1"]=$dt
-    printf 'TIMED %-12s %ds\n' "$1" "$dt"
-    if [[ -n "${LOG:-}" ]]; then printf 'TIMED %-12s %ds\n' "$1" "$dt" >> "$LOG"; fi
+    local dt
+    dt=$(fmt_dur "$dt_us")
+    STAGE_ORDER+=("$1"); STAGE_SECS["$1"]=$dt_us
+    printf '%s TIMED %-12s %s\n' "$(date '+%H:%M:%S')" "$1" "$dt"
+    if [[ -n "${LOG:-}" ]]; then printf '%s TIMED %-12s %s\n' "$(date '+%H:%M:%S')" "$1" "$dt" >> "$LOG"; fi
 }
 report_times() {
     [[ "${TIMES_REPORTED:-0}" -eq 1 ]] && return 0
     TIMES_REPORTED=1
-    local total=$((SECONDS - SYNC_T0)) l
+    local total_us total
+    total_us=$(us_diff "$SYNC_T0" "$EPOCHREALTIME")
+    total=$(fmt_dur "$total_us")
     { printf '\n--- TIMINGS (wall-clock) ---\n'
-      for l in "${STAGE_ORDER[@]}"; do printf '  %-12s %ss\n' "$l" "${STAGE_SECS[$l]}"; done
-      printf '  %-12s %ss\n' "TOTAL" "$total"; }
+      local l ms
+      for l in "${STAGE_ORDER[@]}"; do
+          ms=$(fmt_dur "${STAGE_SECS[$l]}")
+          printf '  %-12s %s\n' "$l" "$ms"
+      done
+      printf '  %-12s %s\n' "TOTAL" "$total"; }
     if [[ -n "${LOG:-}" ]]; then
         { echo "--- TIMINGS (wall-clock) ---"
-          for l in "${STAGE_ORDER[@]}"; do echo "  $l ${STAGE_SECS[$l]}s"; done
-          echo "  TOTAL ${total}s"; } >> "$LOG"
+          local l ms
+          for l in "${STAGE_ORDER[@]}"; do
+              ms=$(fmt_dur "${STAGE_SECS[$l]}")
+              echo "  $l $ms"
+          done
+          echo "  TOTAL $total"; } >> "$LOG"
     fi
 }
 trap report_times EXIT

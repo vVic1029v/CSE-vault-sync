@@ -114,8 +114,8 @@ def timed(label=None):
             try:
                 return fn(*args, **kwargs)
             finally:
-                dt = time.perf_counter() - t0
-                print(f"TIMED {name}: {dt:.1f}s", file=sys.stderr,
+                dt_ms = (time.perf_counter() - t0) * 1000
+                print(f"TIMED {name}: {dt_ms:.0f}ms", file=sys.stderr,
                       flush=True)
         return wrapper
     return deco

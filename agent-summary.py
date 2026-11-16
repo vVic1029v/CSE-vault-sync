@@ -16,6 +16,7 @@ import argparse
 import re
 import subprocess
 import sys
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -155,19 +156,32 @@ def annotated_counts(tt_dir):
 
 @timed("summary.git")
 def git_head(vault):
+    """HEAD stamp for the dashboard. Best-effort: each call is timed
+    separately and bounded (a stall here must never cost ~2xGIT_TIMEOUT
+    of a run — it is informational only)."""
     try:
-        head = subprocess.run(["git", "-C", str(vault), "rev-parse", "--short",
-                               "HEAD"], capture_output=True, text=True,
-                              timeout=10)
-        dirty = subprocess.run(["git", "-C", str(vault), "status",
-                                "--porcelain"], capture_output=True, text=True,
-                               timeout=10)
+        head, _ = _run_git(["rev-parse", "--short", "HEAD"], vault,
+                           "rev-parse")
+        dirty, _ = _run_git(["status", "--porcelain"], vault, "status")
         if head.returncode != 0:
             return "unavailable"
         h = head.stdout.strip()
         return h + "+dirty" if dirty.stdout.strip() else h
     except (OSError, subprocess.SubprocessError):
         return "unavailable"
+
+
+def _run_git(args, vault, label, timeout=3):
+    """Run one git command; always report its wall time, even on timeout."""
+    t0 = time.perf_counter()
+    try:
+        return subprocess.run(["git", "-C", str(vault), *args],
+                              capture_output=True, text=True,
+                              timeout=timeout), None
+    finally:
+        print(f"TIMED summary.git.{label}: "
+              f"{(time.perf_counter() - t0) * 1000:.0f}ms",
+              file=sys.stderr, flush=True)
 
 
 def section(lines, title, items, cap=15):

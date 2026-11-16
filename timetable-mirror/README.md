@@ -37,9 +37,9 @@ anything else (calendar drags are reverted too).
 - Course: `DESCRIPTION` → `Course code: X`, else `SUMMARY` prefix (`CSE11A`);
   linked to the vault-side `Courses/<Brightspace-dir>` hub (one per
   `/`-separated part).
-- Lecture note: any vault note named `<CODE> - YYYY-MM-DD` (optional
+- Lecture notes: any vault notes named `<CODE> - YYYY-MM-DD` (optional
   ` - custom title` suffix), matched by filename alone across the whole
-  vault — parenting is irrelevant. Generated dirs (`Brightspace/`,
+  vault — parenting is irrelevant; all same-day matches are listed. Generated dirs (`Brightspace/`,
   `Courses/`, `Timetable/`) and Excalidraw artifacts (`*.excalidraw.md`,
   drawing payloads rather than notes) are never matched. The dated note
   links the class instance of the same day (never used as the course

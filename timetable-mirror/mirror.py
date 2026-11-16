@@ -91,18 +91,19 @@ def course_targets(vault, code):
     return targets
 
 
-def lecture_note_for(vault, code, day):
-    """User note shaped 'CODE - DATE( - title)?.md' for day, whole vault.
+def lecture_notes_for(vault, code, day):
+    """User notes shaped 'CODE - DATE( - title)?.md' for day, whole vault.
 
     Parenting is irrelevant — only the filename matters. Generated dirs
     (Brightspace/Courses/Timetable) and Excalidraw artifacts
     ('*.excalidraw.md', which are drawing payloads, not notes) are
-    skipped.
+    skipped. Returns all matches, sorted by filename.
     """
     if not code or not day:
-        return None
+        return []
     rx = re.compile(r"^" + re.escape(code)
                     + r" - (\d{4}-\d{2}-\d{2})( - .*)?\.md$")
+    found = []
     for p in sorted(vault.rglob("*.md")):
         try:
             rel = p.relative_to(vault)
@@ -114,11 +115,11 @@ def lecture_note_for(vault, code, day):
             continue
         m = rx.match(p.name)
         if m and m.group(1) == day:
-            return p
-    return None
+            found.append(p)
+    return found
 
 
-def build_auto(title, when, code, kind, room, targets, lecture):
+def build_auto(title, when, code, kind, room, targets, lectures):
     """AUTO marked region for one instance note."""
     auto = [f"# {title}", "",
             "> [!info]- 🕐 When & where",
@@ -133,7 +134,7 @@ def build_auto(title, when, code, kind, room, targets, lecture):
              "Dragging on the calendar is reverted. Hand-made sessions go "
              "in `Sessions/`.",
              ""]
-    if targets or lecture:
+    if targets or lectures:
         auto.append("> [!note]- 🔗 Links")
         if targets:
             dirnames = [t.split("/", 1)[1] for t in targets]
@@ -143,12 +144,22 @@ def build_auto(title, when, code, kind, room, targets, lecture):
                 f"[[Courses/{d} Notebook|📓 {d} Notebook]]" for d in dirnames))
             auto.append("> - Brightspace: " + " · ".join(
                 f"[[Brightspace/{d}/{d}]]" for d in dirnames))
-        if lecture:
-            auto.append(f"> - Lecture notes: [[{lecture.stem}]]")
+        if lectures:
+            auto.append("> - Lecture notes: " + " · ".join(
+                f"[[{p.stem}]]" for p in lectures))
         elif targets:
             auto.append("> - _No dated lecture note for this day yet._")
         auto.append("")
     return "\n".join(auto)
+
+
+def lecture_fm_line(lectures):
+    """`lecture:` frontmatter line: scalar for one note (legacy shape),
+    YAML list for several."""
+    if len(lectures) == 1:
+        return f"lecture: \"[[{lectures[0].stem}]]\""
+    return "lecture: [" + ", ".join(
+        f"\"[[{p.stem}]]\"" for p in lectures) + "]"
 
 
 def refresh_links(out_dir, vault):
@@ -187,9 +198,9 @@ def refresh_links(out_dir, vault):
         kind = str(fm.get("kind", "") or "")
         room = str(fm.get("room", "") or "")
         targets = course_targets(vault, code)
-        lecture = lecture_note_for(vault, code, day)
+        lectures = lecture_notes_for(vault, code, day)
         new_auto = build_auto(title, f"{day} · {start}–{end}",
-                              code, kind, room, targets, lecture)
+                              code, kind, room, targets, lectures)
         lines = head.split("\n")
         try:
             fend = lines.index("---", 1)
@@ -203,8 +214,8 @@ def refresh_links(out_dir, vault):
         if targets:
             link_lines.append("course_notes: [" + ", ".join(
                 f"\"[[{t}]]\"" for t in targets) + "]")
-        if lecture:
-            link_lines.append(f"lecture: \"[[{lecture.stem}]]\"")
+        if lectures:
+            link_lines.append(lecture_fm_line(lectures))
         try:
             at = next(i for i, l in enumerate(fmbody)
                       if l.startswith("tags:"))
@@ -216,7 +227,7 @@ def refresh_links(out_dir, vault):
             AUTO_END + "\n" + tail
         new_text = maintain_annotated(new_text)
         n += 1
-        if lecture:
+        if lectures:
             linked += 1
         if new_text != text:
             path.write_text(new_text.rstrip() + "\n", encoding="utf-8")
@@ -235,7 +246,7 @@ def emit(out_dir, vault, start, end, summary, code, kind, room, uid,
     """
     day = start.strftime("%Y-%m-%d")
     targets = course_targets(vault, code)
-    lecture = lecture_note_for(vault, code, day)
+    lectures = lecture_notes_for(vault, code, day)
     core = sanitize(summary, 60)
     prefix = "" if (code and core.startswith(sanitize(code))) else \
         (sanitize(code + " ", 24) if code else "")
@@ -263,12 +274,12 @@ def emit(out_dir, vault, start, end, summary, code, kind, room, uid,
     if targets:
         fm.append("course_notes: [" + ", ".join(
             f"\"[[{t}]]\"" for t in targets) + "]")
-    if lecture:
-        fm.append(f"lecture: \"[[{lecture.stem}]]\"")
+    if lectures:
+        fm.append(lecture_fm_line(lectures))
     fm += [tags_line(["timetable"], partial=True),
            f"uid: {yq(uid)}", "---"]
     when = f"{day} · {start.strftime('%H:%M')}–{end.strftime('%H:%M')}"
-    new_auto = build_auto(title, when, code, kind, room, targets, lecture)
+    new_auto = build_auto(title, when, code, kind, room, targets, lectures)
     if path.exists():
         old = path.read_text(encoding="utf-8")
         head, _, tail = split_markers(old)
@@ -281,7 +292,7 @@ def emit(out_dir, vault, start, end, summary, code, kind, room, uid,
                                new_auto, AUTO_END, "", "## Notes", ""])
     path.write_text(text.rstrip() + "\n", encoding="utf-8")
     written.add(path)
-    return bool(targets), bool(lecture)
+    return bool(targets), bool(lectures)
 
 
 def maintain_annotated(text):

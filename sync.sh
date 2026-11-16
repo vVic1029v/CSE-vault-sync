@@ -20,7 +20,7 @@
 #   Timetable/ + Courses/ are git-tracked  -> checkpoint / diff / rollback via git
 #   Brightspace/ is git-ignored (by policy: never commit downloaded course
 #     material) -> covered by a full pre-sync backup + sha256 manifests
-#     under /tmp instead. Rollback restores the backup verbatim.
+#     under disk cache instead. Rollback restores the backup verbatim.
 set -euo pipefail
 
 SYNC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,6 +50,60 @@ sec()  { printf '\n%b%s%b\n' "${C_BOLD}${C_CYAN}" "$*" "${C_OFF}"; if [[ -n "${L
 sub()  { printf '\n%b%s%b\n' "${C_BOLD}${C_YELLOW}" "$*" "${C_OFF}"; }
 ok()   { printf '\n%b%s%b\n' "${C_BOLD}${C_GREEN}" "$*" "${C_OFF}"; }
 warn() { printf '\n%b%b%b\n' "${C_BOLD}${C_RED}" "$*" "${C_OFF}"; }
+
+# --- stage timing: `mark <label>` records wall-clock time since the
+# previous mark (the Python @timed decorator complements this with
+# intra-stage detail on stderr). Millisecond resolution + absolute clock
+# per mark so silent gaps can be cross-referenced with system logs.
+# The table prints on EXIT, so every path — commit, rollback, in-sync,
+# failure — reports.
+SYNC_T0=$EPOCHREALTIME
+T_LAST=$EPOCHREALTIME
+declare -A STAGE_SECS=()
+STAGE_ORDER=()
+us_diff() {  # $1 = start, $2 = end (EPOCHREALTIME): echo microseconds
+    local a=${1/./} b=${2/./}
+    echo $((10#$b - 10#$a))
+}
+fmt_dur() {  # microseconds -> "12.3s"
+    local ms=$(($1 / 1000))
+    printf '%d.%01ds' $((ms / 1000)) $(((ms / 100) % 10))
+}
+mark() {
+    local now=$EPOCHREALTIME
+    local dt_us
+    dt_us=$(us_diff "$T_LAST" "$now")
+    T_LAST=$now
+    local dt
+    dt=$(fmt_dur "$dt_us")
+    STAGE_ORDER+=("$1"); STAGE_SECS["$1"]=$dt_us
+    printf '%s TIMED %-12s %s\n' "$(date '+%H:%M:%S')" "$1" "$dt"
+    if [[ -n "${LOG:-}" ]]; then printf '%s TIMED %-12s %s\n' "$(date '+%H:%M:%S')" "$1" "$dt" >> "$LOG"; fi
+}
+report_times() {
+    [[ "${TIMES_REPORTED:-0}" -eq 1 ]] && return 0
+    TIMES_REPORTED=1
+    local total_us total
+    total_us=$(us_diff "$SYNC_T0" "$EPOCHREALTIME")
+    total=$(fmt_dur "$total_us")
+    { printf '\n--- TIMINGS (wall-clock) ---\n'
+      local l ms
+      for l in "${STAGE_ORDER[@]}"; do
+          ms=$(fmt_dur "${STAGE_SECS[$l]}")
+          printf '  %-12s %s\n' "$l" "$ms"
+      done
+      printf '  %-12s %s\n' "TOTAL" "$total"; }
+    if [[ -n "${LOG:-}" ]]; then
+        { echo "--- TIMINGS (wall-clock) ---"
+          local l ms
+          for l in "${STAGE_ORDER[@]}"; do
+              ms=$(fmt_dur "${STAGE_SECS[$l]}")
+              echo "  $l $ms"
+          done
+          echo "  TOTAL $total"; } >> "$LOG"
+    fi
+}
+trap report_times EXIT
 
 usage() {
     cat <<'EOF'
@@ -227,6 +281,7 @@ fi
 CHECKPOINT="$(git -C "$VAULT" rev-parse HEAD)"
 git -C "$VAULT" tag "$TAG" "$CHECKPOINT"
 sec "CHECKPOINT $CHECKPOINT (tag $TAG)"
+mark "checkpoint"
 # First-run edge: untracked dashboards are invisible to reset --hard,
 # so remember to clean them explicitly on rollback.
 SUMMARY_WAS_TRACKED=1
@@ -234,19 +289,23 @@ for f in AGENT-SUMMARY.md Habits.md; do
     git -C "$VAULT" ls-files --error-unmatch -- "$f" >/dev/null 2>&1 || SUMMARY_WAS_TRACKED=0
 done
 
-WORK="$(mktemp -d /tmp/vault-sync-XXXXXX)"
+WORK_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/vault-sync"
+mkdir -p "$WORK_ROOT"
+WORK="$(mktemp -d "$WORK_ROOT/vault-sync-XXXXXX")"
 LOG="$WORK/run.log"
 
 # Prune workdirs left by previous runs, keeping only the newest one.
-# Each workdir holds a full Brightspace backup (~GBs on tmpfs), so a
-# second run can fill /tmp and take the session down (incident
-# 2026-11-16: 5.8G backup x2 on a 16G tmpfs). Only our own dirs are
-# touched (shared /tmp: each user keeps their last). Backups inherit
-# the vault's read-only bits via `cp -a`, so re-add write permission
-# first — plain `rm -rf` fails with Permission denied (no sudo needed;
-# everything here is owned by us).
-prune_old_workdirs() {
-    local d keep=1
+# Each workdir holds a full Brightspace backup (~GBs). These used to
+# live on the /tmp tmpfs, where a second run could fill it and take the
+# session down (incident 2026-11-16: 5.8G backup x2 on a 16G tmpfs);
+# they now live disk-backed under $WORK_ROOT (same filesystem as the
+# vault, which also keeps a future hardlink snapshot possible).
+# Only our own dirs are touched (shared machine: each user keeps their
+# last). Backups inherit the vault's read-only bits via `cp -a`, so
+# re-add write permission first — plain `rm -rf` fails with Permission
+# denied (no sudo needed; everything here is owned by us).
+prune_old_workdirs() {  # $1 = root dir, $2 = keep count
+    local root="$1" keep="$2" d
     while IFS= read -r d; do
         [[ "$d" == "$WORK" ]] && continue
         if [[ "$keep" -gt 0 ]]; then
@@ -259,25 +318,40 @@ prune_old_workdirs() {
         else
             warn "WARNING: could not remove stale workdir $d (remove it manually)"
         fi
-    done < <(find /tmp -maxdepth 1 -name 'vault-sync-*' -user "$(id -un)" \
+    done < <(find "$root" -maxdepth 1 -name 'vault-sync-*' -user "$(id -un)" \
         -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2- || true)
 }
-prune_old_workdirs
+prune_old_workdirs "$WORK_ROOT" 1
+# One-time migration: pre-2026-11-16 runs kept workdirs on /tmp.
+prune_old_workdirs /tmp 0
 
 # Brightspace is git-ignored: snapshot it with a verbatim backup + manifests.
-# Manifest lines are "<sha256>\t<relpath>", sorted by path. The hash is
-# computed via stdin redirect (never parsed out of a filename-bearing line)
-# because vault paths contain spaces.
-bs_manifest() {  # $1 = output file
-    (cd "$VAULT/Brightspace" && find . -type f -print0 | sort -z |
-        while IFS= read -r -d '' f; do
-            printf '%s\t%s\n' "$(sha256sum < "$f" | cut -d' ' -f1)" "$f"
-        done | sort -t "$(printf '\t')" -k2,2) > "$1"
+# Manifests are built by vaultlib/manifest.py (one process, size+mtime
+# shortcut against a previous manifest) instead of forking sha256sum
+# per file — that was ~70s of a 100s cached run. Format stays
+# "<sha256>\t<./relpath>" sorted by path, so the review comm/join below
+# is untouched. Rollback restores from the backup dir, never manifests.
+bs_manifest() {  # $1 = root dir, $2 = out prefix, $3 = prev prefix (optional)
+    if [[ -n "${3:-}" ]]; then
+        python3 "$SYNC_DIR/vaultlib/manifest.py" "$1" "$2" "$3"
+    else
+        python3 "$SYNC_DIR/vaultlib/manifest.py" "$1" "$2"
+    fi
 }
 if [[ "$SKIP_BS" -eq 0 && -d "$VAULT/Brightspace" ]]; then
     sec "SNAPSHOT Brightspace/ backup (git-ignored, restores on rollback)"
     cp -a "$VAULT/Brightspace" "$WORK/bs-backup"
-    bs_manifest "$WORK/bs-before.sums"
+    # Previous run's post-sync manifest (prune kept the newest old
+    # workdir): files untouched since reuse their sha via size+mtime.
+    BS_PREV=""
+    while IFS= read -r cand; do
+        d="${cand%/bs-after.sums}"
+        [[ "$d" == "$WORK" ]] && continue
+        if [[ -f "$d/bs-after.stat" ]]; then BS_PREV="${cand%.sums}"; break; fi
+    done < <(find "$WORK_ROOT" -maxdepth 2 -name 'bs-after.sums' \
+        -user "$(id -un)" -printf '%T@ %p\n' 2>/dev/null \
+        | sort -rn | cut -d' ' -f2- || true)
+    bs_manifest "$VAULT/Brightspace" "$WORK/bs-before" "$BS_PREV"
     # Files touched after the last successful sync OR vault build are
     # (almost certainly) hand edits inside the read-only mirror — the
     # rebuild will overwrite them. last-vault-build.txt is written by this
@@ -298,6 +372,7 @@ if [[ "$SKIP_BS" -eq 0 && -d "$VAULT/Brightspace" ]]; then
 else
     : > "$WORK/bs-localmods.txt"
 fi
+mark "snapshot"
 
 # ------------------------------------------------------------------- stages --
 STAGES_RUN=()
@@ -323,6 +398,7 @@ if [[ "$SKIP_BS" -eq 0 ]]; then
     elif [[ -d "$BS_CACHE/_meta" ]]; then
         date -u +%FT%TZ > "$BS_CACHE/_meta/last-vault-build.txt"
     fi
+    mark "brightspace"
 fi
 
 if [[ "$fail" -eq 0 && "$SKIP_TT" -eq 0 ]]; then
@@ -336,6 +412,7 @@ if [[ "$fail" -eq 0 && "$SKIP_TT" -eq 0 ]]; then
         warn "ERROR: timetable stage failed — rolling back" >&2
         fail=1
     fi
+    mark "timetable"
 fi
 
 if [[ "$fail" -eq 0 && "$SKIP_CO" -eq 0 ]]; then
@@ -345,6 +422,7 @@ if [[ "$fail" -eq 0 && "$SKIP_CO" -eq 0 ]]; then
         warn "ERROR: courses stage failed — rolling back" >&2
         fail=1
     fi
+    mark "courses"
 fi
 
 if [[ "$fail" -eq 0 && "$SKIP_SU" -eq 0 ]]; then
@@ -353,6 +431,7 @@ if [[ "$fail" -eq 0 && "$SKIP_SU" -eq 0 ]]; then
     if ! python3 "$SYNC_DIR/agent-summary.py" --vault "$VAULT" 2>&1 | tee -a "$LOG"; then
         warn "WARNING: agent-summary stage failed — continuing (dashboard regenerates on access)"
     fi
+    mark "summary"
 fi
 
 rollback() {
@@ -370,6 +449,7 @@ rollback() {
     fi
     echo "Rolled back. Pre-sync state is commit $CHECKPOINT / tag $TAG."
     echo "Full generator output: $LOG"
+    mark "rollback"
 }
 
 if [[ "$fail" -eq 1 ]]; then
@@ -382,7 +462,7 @@ fi
 STATUS="$(git -C "$VAULT" status --porcelain -- "${TRACKED_GEN[@]}" || true)"
 BS_ADDED=""; BS_REMOVED=""; BS_MODIFIED=""; BS_RENAMED=""; BS_OVERWRITE=""; BS_NOISE=0
 if [[ -d "$WORK/bs-backup" ]]; then
-    bs_manifest "$WORK/bs-after.sums"
+    bs_manifest "$VAULT/Brightspace" "$WORK/bs-after" "$WORK/bs-before"
     TAB="$(printf '\t')"
     BS_ADDED="$(comm -13 <(cut -f2 -d "$TAB" "$WORK/bs-before.sums") \
                          <(cut -f2 -d "$TAB" "$WORK/bs-after.sums") || true)"
@@ -446,6 +526,7 @@ if [[ -d "$WORK/bs-backup" ]]; then
         done <<< "$BS_MODIFIED"
     fi
 fi
+mark "review"
 
 if [[ -z "$STATUS" && -z "$BS_ADDED" && -z "$BS_REMOVED" && -z "$BS_OVERWRITE" && -z "$BS_RENAMED" ]]; then
     ok "IN SYNC — generators ran (${STAGES_RUN[*]:-none}), nothing changed"

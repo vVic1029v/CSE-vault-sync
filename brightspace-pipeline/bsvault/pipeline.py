@@ -11,6 +11,7 @@ import sys
 from datetime import datetime, timezone
 
 from . import auth, vault as vault_mod
+from autolib import timed
 from .client import BrightspaceClient
 from .config import LP_VER
 from .selftest import selftest
@@ -68,6 +69,7 @@ def fetch_courses(api, meta_dir, logfile):
     return me, courses
 
 
+@timed("pipeline.sync")
 def run_sync(api, paths, courses, manifest, manifest_path, logfile):
     """Sync every course into the RAW cache. Returns (new, skipped)."""
     syncer = Syncer(api, logfile)

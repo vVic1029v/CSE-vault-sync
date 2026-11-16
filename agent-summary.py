@@ -15,8 +15,13 @@ Usage:
 import argparse
 import re
 import subprocess
+import sys
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "vaultlib"))
+from autolib import timed
 
 CORE_TAGS = {"study", "project", "exam"}
 TASK_RE = re.compile(r"^-\s+\[([ xX])\]\s*(.*)$")
@@ -35,6 +40,7 @@ def strip_comments(text):
     return COMMENT_RE.sub("", text)
 
 
+@timed("summary.tasks")
 def parse_tasks(daily_dir):
     """(open_tasks, done_today_count). Each task: dict(text, tags, due, est, src)."""
     open_tasks, done = [], 0
@@ -85,6 +91,7 @@ def weekkey(d):
     return (iso[0], iso[1])
 
 
+@timed("summary.timetable")
 def parse_timetable(tt_dir):
     """List of dicts: date, start, end, title, room, kind, codes, lecture, path."""
     out = []
@@ -127,6 +134,7 @@ def notes_body(text):
     return "" if body in ("", "-") else body
 
 
+@timed("summary.annotated")
 def annotated_counts(tt_dir):
     """code -> number of Timetable notes with non-empty ## Notes."""
     counts = {}
@@ -146,20 +154,34 @@ def annotated_counts(tt_dir):
     return counts
 
 
+@timed("summary.git")
 def git_head(vault):
+    """HEAD stamp for the dashboard. Best-effort: each call is timed
+    separately and bounded (a stall here must never cost ~2xGIT_TIMEOUT
+    of a run — it is informational only)."""
     try:
-        head = subprocess.run(["git", "-C", str(vault), "rev-parse", "--short",
-                               "HEAD"], capture_output=True, text=True,
-                              timeout=10)
-        dirty = subprocess.run(["git", "-C", str(vault), "status",
-                                "--porcelain"], capture_output=True, text=True,
-                               timeout=10)
+        head, _ = _run_git(["rev-parse", "--short", "HEAD"], vault,
+                           "rev-parse")
+        dirty, _ = _run_git(["status", "--porcelain"], vault, "status")
         if head.returncode != 0:
             return "unavailable"
         h = head.stdout.strip()
         return h + "+dirty" if dirty.stdout.strip() else h
     except (OSError, subprocess.SubprocessError):
         return "unavailable"
+
+
+def _run_git(args, vault, label, timeout=3):
+    """Run one git command; always report its wall time, even on timeout."""
+    t0 = time.perf_counter()
+    try:
+        return subprocess.run(["git", "-C", str(vault), *args],
+                              capture_output=True, text=True,
+                              timeout=timeout), None
+    finally:
+        print(f"TIMED summary.git.{label}: "
+              f"{(time.perf_counter() - t0) * 1000:.0f}ms",
+              file=sys.stderr, flush=True)
 
 
 def section(lines, title, items, cap=15):
@@ -174,6 +196,7 @@ def section(lines, title, items, cap=15):
     lines.append("")
 
 
+@timed("summary.habits")
 def habit_counts(daily_dir, tag=HABIT_TAG):
     """date -> checkbox lines carrying #tag (open or done — no distinction)."""
     counts = {}
@@ -250,6 +273,7 @@ def emit(path, lines, stamp):
     return True
 
 
+@timed("summary.main")
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--vault", default=str(Path.home() / "Documents/OBSIDIAN/holanda"))

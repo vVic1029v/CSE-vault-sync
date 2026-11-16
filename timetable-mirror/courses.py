@@ -19,7 +19,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vaultlib"))
 from autolib import (AUTO_END, AUTO_START, banner, make_readonly,
-                     make_writable, read_section, split_markers, tags_line)
+                     make_writable, read_section, split_markers, tags_line,
+                     timed)
 
 HUB_BANNER = banner("courses-hub",
                     "user content outside markers is preserved")
@@ -253,6 +254,7 @@ def notebook_text(dirname, code):
     return "\n".join(fm + body).rstrip() + "\n"
 
 
+@timed("courses.main")
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--vault", default=str(Path.home() / "Documents/OBSIDIAN/holanda"))

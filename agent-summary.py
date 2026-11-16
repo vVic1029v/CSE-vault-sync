@@ -15,8 +15,12 @@ Usage:
 import argparse
 import re
 import subprocess
+import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "vaultlib"))
+from autolib import timed
 
 CORE_TAGS = {"study", "project", "exam"}
 TASK_RE = re.compile(r"^-\s+\[([ xX])\]\s*(.*)$")
@@ -35,6 +39,7 @@ def strip_comments(text):
     return COMMENT_RE.sub("", text)
 
 
+@timed("summary.tasks")
 def parse_tasks(daily_dir):
     """(open_tasks, done_today_count). Each task: dict(text, tags, due, est, src)."""
     open_tasks, done = [], 0
@@ -85,6 +90,7 @@ def weekkey(d):
     return (iso[0], iso[1])
 
 
+@timed("summary.timetable")
 def parse_timetable(tt_dir):
     """List of dicts: date, start, end, title, room, kind, codes, lecture, path."""
     out = []
@@ -127,6 +133,7 @@ def notes_body(text):
     return "" if body in ("", "-") else body
 
 
+@timed("summary.annotated")
 def annotated_counts(tt_dir):
     """code -> number of Timetable notes with non-empty ## Notes."""
     counts = {}
@@ -146,6 +153,7 @@ def annotated_counts(tt_dir):
     return counts
 
 
+@timed("summary.git")
 def git_head(vault):
     try:
         head = subprocess.run(["git", "-C", str(vault), "rev-parse", "--short",
@@ -174,6 +182,7 @@ def section(lines, title, items, cap=15):
     lines.append("")
 
 
+@timed("summary.habits")
 def habit_counts(daily_dir, tag=HABIT_TAG):
     """date -> checkbox lines carrying #tag (open or done — no distinction)."""
     counts = {}
@@ -250,6 +259,7 @@ def emit(path, lines, stamp):
     return True
 
 
+@timed("summary.main")
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--vault", default=str(Path.home() / "Documents/OBSIDIAN/holanda"))

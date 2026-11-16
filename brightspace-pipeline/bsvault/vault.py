@@ -11,7 +11,7 @@ import shutil
 
 from .config import AUTO_TAG  # noqa: F401  (also installs vaultlib sys.path)
 from autolib import (AUTO_END, AUTO_START, make_readonly, make_writable,
-                     tags_line)
+                     tags_line, timed)
 from .notes import (EmitCtx, course_vault_name, emit_level, label,
                     write_moc_note)
 from .utils import log, sanitize, utcnow
@@ -227,6 +227,7 @@ def prune_orphans(vault, logfile=None):
         log(f"VAULT: pruned {len(removed)} stale folders: {removed}", logfile)
 
 
+@timed("vault.build")
 def build_vault(paths, logfile, exclude=(), read_only=False,
                 virt_folder=False, virt_root=None, sanitize_links=True):
     """Compose the full vault build; return [(code, vname, entries, files)]."""

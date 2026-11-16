@@ -51,6 +51,37 @@ sub()  { printf '\n%b%s%b\n' "${C_BOLD}${C_YELLOW}" "$*" "${C_OFF}"; }
 ok()   { printf '\n%b%s%b\n' "${C_BOLD}${C_GREEN}" "$*" "${C_OFF}"; }
 warn() { printf '\n%b%b%b\n' "${C_BOLD}${C_RED}" "$*" "${C_OFF}"; }
 
+# --- stage timing: `mark <label>` records wall-clock seconds since the
+# previous mark (the Python @timed decorator complements this with
+# intra-stage detail on stderr). The table prints on EXIT, so every
+# path — commit, rollback, in-sync, failure — reports.
+SYNC_T0=$SECONDS
+T_LAST=$SECONDS
+declare -A STAGE_SECS=()
+STAGE_ORDER=()
+mark() {
+    local now=$SECONDS
+    local dt=$((now - T_LAST))
+    T_LAST=$now
+    STAGE_ORDER+=("$1"); STAGE_SECS["$1"]=$dt
+    printf 'TIMED %-12s %ds\n' "$1" "$dt"
+    if [[ -n "${LOG:-}" ]]; then printf 'TIMED %-12s %ds\n' "$1" "$dt" >> "$LOG"; fi
+}
+report_times() {
+    [[ "${TIMES_REPORTED:-0}" -eq 1 ]] && return 0
+    TIMES_REPORTED=1
+    local total=$((SECONDS - SYNC_T0)) l
+    { printf '\n--- TIMINGS (wall-clock) ---\n'
+      for l in "${STAGE_ORDER[@]}"; do printf '  %-12s %ss\n' "$l" "${STAGE_SECS[$l]}"; done
+      printf '  %-12s %ss\n' "TOTAL" "$total"; }
+    if [[ -n "${LOG:-}" ]]; then
+        { echo "--- TIMINGS (wall-clock) ---"
+          for l in "${STAGE_ORDER[@]}"; do echo "  $l ${STAGE_SECS[$l]}s"; done
+          echo "  TOTAL ${total}s"; } >> "$LOG"
+    fi
+}
+trap report_times EXIT
+
 usage() {
     cat <<'EOF'
 Usage: sync.sh [options]
@@ -227,6 +258,7 @@ fi
 CHECKPOINT="$(git -C "$VAULT" rev-parse HEAD)"
 git -C "$VAULT" tag "$TAG" "$CHECKPOINT"
 sec "CHECKPOINT $CHECKPOINT (tag $TAG)"
+mark "checkpoint"
 # First-run edge: untracked dashboards are invisible to reset --hard,
 # so remember to clean them explicitly on rollback.
 SUMMARY_WAS_TRACKED=1
@@ -265,19 +297,30 @@ prune_old_workdirs() {
 prune_old_workdirs
 
 # Brightspace is git-ignored: snapshot it with a verbatim backup + manifests.
-# Manifest lines are "<sha256>\t<relpath>", sorted by path. The hash is
-# computed via stdin redirect (never parsed out of a filename-bearing line)
-# because vault paths contain spaces.
-bs_manifest() {  # $1 = output file
-    (cd "$VAULT/Brightspace" && find . -type f -print0 | sort -z |
-        while IFS= read -r -d '' f; do
-            printf '%s\t%s\n' "$(sha256sum < "$f" | cut -d' ' -f1)" "$f"
-        done | sort -t "$(printf '\t')" -k2,2) > "$1"
+# Manifests are built by vaultlib/manifest.py (one process, size+mtime
+# shortcut against a previous manifest) instead of forking sha256sum
+# per file — that was ~70s of a 100s cached run. Format stays
+# "<sha256>\t<./relpath>" sorted by path, so the review comm/join below
+# is untouched. Rollback restores from the backup dir, never manifests.
+bs_manifest() {  # $1 = root dir, $2 = out prefix, $3 = prev prefix (optional)
+    if [[ -n "${3:-}" ]]; then
+        python3 "$SYNC_DIR/vaultlib/manifest.py" "$1" "$2" "$3"
+    else
+        python3 "$SYNC_DIR/vaultlib/manifest.py" "$1" "$2"
+    fi
 }
 if [[ "$SKIP_BS" -eq 0 && -d "$VAULT/Brightspace" ]]; then
     sec "SNAPSHOT Brightspace/ backup (git-ignored, restores on rollback)"
     cp -a "$VAULT/Brightspace" "$WORK/bs-backup"
-    bs_manifest "$WORK/bs-before.sums"
+    # Previous run's post-sync manifest (prune kept the newest old
+    # workdir): files untouched since reuse their sha via size+mtime.
+    BS_PREV=""
+    for cand in $(ls -td /tmp/vault-sync-*/bs-after.sums 2>/dev/null || true); do
+        d="${cand%/bs-after.sums}"
+        [[ "$d" == "$WORK" ]] && continue
+        if [[ -f "$d/bs-after.stat" ]]; then BS_PREV="${cand%.sums}"; break; fi
+    done
+    bs_manifest "$VAULT/Brightspace" "$WORK/bs-before" "$BS_PREV"
     # Files touched after the last successful sync OR vault build are
     # (almost certainly) hand edits inside the read-only mirror — the
     # rebuild will overwrite them. last-vault-build.txt is written by this
@@ -298,6 +341,7 @@ if [[ "$SKIP_BS" -eq 0 && -d "$VAULT/Brightspace" ]]; then
 else
     : > "$WORK/bs-localmods.txt"
 fi
+mark "snapshot"
 
 # ------------------------------------------------------------------- stages --
 STAGES_RUN=()
@@ -323,6 +367,7 @@ if [[ "$SKIP_BS" -eq 0 ]]; then
     elif [[ -d "$BS_CACHE/_meta" ]]; then
         date -u +%FT%TZ > "$BS_CACHE/_meta/last-vault-build.txt"
     fi
+    mark "brightspace"
 fi
 
 if [[ "$fail" -eq 0 && "$SKIP_TT" -eq 0 ]]; then
@@ -336,6 +381,7 @@ if [[ "$fail" -eq 0 && "$SKIP_TT" -eq 0 ]]; then
         warn "ERROR: timetable stage failed — rolling back" >&2
         fail=1
     fi
+    mark "timetable"
 fi
 
 if [[ "$fail" -eq 0 && "$SKIP_CO" -eq 0 ]]; then
@@ -345,6 +391,7 @@ if [[ "$fail" -eq 0 && "$SKIP_CO" -eq 0 ]]; then
         warn "ERROR: courses stage failed — rolling back" >&2
         fail=1
     fi
+    mark "courses"
 fi
 
 if [[ "$fail" -eq 0 && "$SKIP_SU" -eq 0 ]]; then
@@ -353,6 +400,7 @@ if [[ "$fail" -eq 0 && "$SKIP_SU" -eq 0 ]]; then
     if ! python3 "$SYNC_DIR/agent-summary.py" --vault "$VAULT" 2>&1 | tee -a "$LOG"; then
         warn "WARNING: agent-summary stage failed — continuing (dashboard regenerates on access)"
     fi
+    mark "summary"
 fi
 
 rollback() {
@@ -370,6 +418,7 @@ rollback() {
     fi
     echo "Rolled back. Pre-sync state is commit $CHECKPOINT / tag $TAG."
     echo "Full generator output: $LOG"
+    mark "rollback"
 }
 
 if [[ "$fail" -eq 1 ]]; then
@@ -382,7 +431,7 @@ fi
 STATUS="$(git -C "$VAULT" status --porcelain -- "${TRACKED_GEN[@]}" || true)"
 BS_ADDED=""; BS_REMOVED=""; BS_MODIFIED=""; BS_RENAMED=""; BS_OVERWRITE=""; BS_NOISE=0
 if [[ -d "$WORK/bs-backup" ]]; then
-    bs_manifest "$WORK/bs-after.sums"
+    bs_manifest "$VAULT/Brightspace" "$WORK/bs-after" "$WORK/bs-before"
     TAB="$(printf '\t')"
     BS_ADDED="$(comm -13 <(cut -f2 -d "$TAB" "$WORK/bs-before.sums") \
                          <(cut -f2 -d "$TAB" "$WORK/bs-after.sums") || true)"
@@ -446,6 +495,7 @@ if [[ -d "$WORK/bs-backup" ]]; then
         done <<< "$BS_MODIFIED"
     fi
 fi
+mark "review"
 
 if [[ -z "$STATUS" && -z "$BS_ADDED" && -z "$BS_REMOVED" && -z "$BS_OVERWRITE" && -z "$BS_RENAMED" ]]; then
     ok "IN SYNC — generators ran (${STAGES_RUN[*]:-none}), nothing changed"

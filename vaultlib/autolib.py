@@ -30,9 +30,12 @@ Importing (stdlib only, no install step):
     from autolib import AUTO_START, AUTO_END, banner, ...
 """
 
+import functools
 import os
 import re
 import stat
+import sys
+import time
 
 AUTO_START = "<!-- AUTO:START -->"
 AUTO_END = "<!-- AUTO:END -->"
@@ -94,6 +97,28 @@ def split_markers(text):
 def yq(value):
     """YAML double-quoted scalar."""
     return '"' + str(value).replace("\\", "\\\\").replace('"', "'") + '"'
+
+
+def timed(label=None):
+    """Decorator printing wall-clock duration to stderr on exit.
+
+    Usage: @timed() or @timed("phase name"). Stderr keeps it out of
+    piped stdout (e.g. tee'd stage output stays clean for parsing).
+    """
+    def deco(fn):
+        name = label or fn.__name__
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            t0 = time.perf_counter()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                dt = time.perf_counter() - t0
+                print(f"TIMED {name}: {dt:.1f}s", file=sys.stderr,
+                      flush=True)
+        return wrapper
+    return deco
 
 
 def make_readonly(root):

@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vaultlib"))
 from autolib import (AUTO_END, AUTO_START, banner, make_writable,
-                     read_section, split_markers, tags_line, yq)
+                     read_section, split_markers, tags_line, timed, yq)
 
 LOCAL_TZ = ZoneInfo("Europe/Amsterdam")
 AUTO_TAG = banner("timetable-mirror")
@@ -91,19 +91,24 @@ def course_targets(vault, code):
     return targets
 
 
-def lecture_notes_for(vault, code, day):
-    """User notes shaped 'CODE - DATE( - title)?.md' for day, whole vault.
+def lecture_notes_for(index, code, day):
+    """All 'CODE - DATE( - title)?.md' matches for day from a lecture_index.
 
-    Parenting is irrelevant — only the filename matters. Generated dirs
-    (Brightspace/Courses/Timetable) and Excalidraw artifacts
-    ('*.excalidraw.md', which are drawing payloads, not notes) are
-    skipped. Returns all matches, sorted by filename.
+    Parenting is irrelevant — only the filename matters (see
+    lecture_index for the scan rules).
     """
-    if not code or not day:
-        return []
-    rx = re.compile(r"^" + re.escape(code)
-                    + r" - (\d{4}-\d{2}-\d{2})( - .*)?\.md$")
-    found = []
+    return list(index.get((code, day), [])) if code and day else []
+
+
+def lecture_index(vault):
+    """One whole-vault scan -> {(code, date): [paths]} for lecture lookup.
+
+    Built once per run and shared by all notes (a per-note rglob is
+    O(notes x vault) — 14s for 271 notes). Keys use the same
+    'CODE - DATE( - title).md' shape the matcher accepts.
+    """
+    rx = re.compile(r"^(.+) - (\d{4}-\d{2}-\d{2})( - .*)?\.md$")
+    index = {}
     for p in sorted(vault.rglob("*.md")):
         try:
             rel = p.relative_to(vault)
@@ -114,9 +119,9 @@ def lecture_notes_for(vault, code, day):
         if p.name.endswith(".excalidraw.md"):
             continue
         m = rx.match(p.name)
-        if m and m.group(1) == day:
-            found.append(p)
-    return found
+        if m:
+            index.setdefault((m.group(1), m.group(2)), []).append(p)
+    return index
 
 
 def build_auto(title, when, code, kind, room, targets, lectures):
@@ -162,6 +167,7 @@ def lecture_fm_line(lectures):
         f"\"[[{p.stem}]]\"" for p in lectures) + "]"
 
 
+@timed("timetable.refresh")
 def refresh_links(out_dir, vault):
     """Offline link refresh of existing instance notes (no ICS fetch).
 
@@ -174,6 +180,7 @@ def refresh_links(out_dir, vault):
     """
     import yaml
     n, changed, linked = 0, 0, 0
+    index = lecture_index(vault)
     for path in sorted(out_dir.glob("*.md")):
         try:
             text = path.read_text(encoding="utf-8")
@@ -198,7 +205,7 @@ def refresh_links(out_dir, vault):
         kind = str(fm.get("kind", "") or "")
         room = str(fm.get("room", "") or "")
         targets = course_targets(vault, code)
-        lectures = lecture_notes_for(vault, code, day)
+        lectures = lecture_notes_for(index, code, day)
         new_auto = build_auto(title, f"{day} · {start}–{end}",
                               code, kind, room, targets, lectures)
         lines = head.split("\n")
@@ -237,16 +244,19 @@ def refresh_links(out_dir, vault):
 
 
 def emit(out_dir, vault, start, end, summary, code, kind, room, uid,
-         written):
+         written, index=None):
     """Surgical write of one instance note. Returns (course?, lecture?).
 
     Markers are absolute: existing files keep everything outside them
     (frontmatter, static headers, user prose) verbatim; only the marked
     region regenerates, plus the single derived `annotated:` line.
+    `index` is a lecture_index shared across the run (built on demand).
     """
     day = start.strftime("%Y-%m-%d")
     targets = course_targets(vault, code)
-    lectures = lecture_notes_for(vault, code, day)
+    if index is None:
+        index = lecture_index(vault)
+    lectures = lecture_notes_for(index, code, day)
     core = sanitize(summary, 60)
     prefix = "" if (code and core.startswith(sanitize(code))) else \
         (sanitize(code + " ", 24) if code else "")
@@ -313,6 +323,7 @@ def maintain_annotated(text):
     return "\n".join(["---", *fm, *lines[end:]])
 
 
+@timed("timetable.main")
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("-o", "--output", required=True,
@@ -349,6 +360,7 @@ def main(argv=None):
 
     n, matched_course, matched_lecture, skipped = 0, 0, 0, 0
     written = set()
+    index = lecture_index(vault)
     for ev in events:
         if str(ev.get("STATUS", "")).upper() == "CANCELLED":
             skipped += 1
@@ -377,7 +389,7 @@ def main(argv=None):
         room = str(ev.get("LOCATION", "")).strip()
         uid = str(ev.get("UID", ""))
         mc, ml = emit(out, vault, s, e, summary, code, kind, room, uid,
-                      written)
+                      written, index)
         n += 1
         matched_course += mc
         matched_lecture += ml
